@@ -1,0 +1,87 @@
+# @cloudsignal/agent
+
+> Server-side agent-to-agent (A2A) messaging over MQTT. Define a named Agent with an onTask handler; it receives, delegates, and request/responds tasks across a CloudSignal MQTT broker. Node.js only (Node >= 18), NOT a browser package.
+
+## Install
+npm install @cloudsignal/agent @cloudsignal/mqtt-client
+# @cloudsignal/mqtt-client is a PEER DEPENDENCY (>=2.2.0); used internally for transport.
+
+## Choose auth mode — ASK THE USER FIRST
+Agent connects only via the token service, so it supports modes 1 and 2 (NOT direct username/password).
+1. External IdP (Supabase/Clerk/Auth0/Firebase): credentials { orgId, externalToken: <IdP JWT>, tokenServiceUrl: 'https://auth.cloudsignal.app' }
+2. Secret key (server-side only; NEVER ship sk_ to the browser): credentials { orgId, secretKey: 'sk_your_...', userEmail: 'agent@your-app.example', tokenServiceUrl: 'https://auth.cloudsignal.app' }
+3. Direct username/password: NOT supported by Agent. Use @cloudsignal/mqtt-client's connect({ host, username, password }) directly, or issue a secret key.
+credentials always needs orgId + tokenServiceUrl; supply externalToken OR (secretKey + userEmail), else it throws.
+
+## Quick start
+import { Agent, InMemoryPersistence } from '@cloudsignal/agent';
+const a = new Agent({
+  name: 'scout',
+  namespace: 'myapp',                 // optional, default 'a2a/v1'
+  capabilities: ['research'],         // optional
+  broker: 'mqtts://connect.cloudsignal.app:8883',
+  credentials: { orgId: 'org_k7xm4pqr2n5t', secretKey: 'sk_your_secret_key', userEmail: 'scout@your-app.example', tokenServiceUrl: 'https://auth.cloudsignal.app' },
+  persistence: new InMemoryPersistence(),
+  onTask: async (task) => { await task.complete('done: ' + (task.messages[0]?.content ?? '')); },
+  onResult: async (r) => { console.log(r.task_id, r.status, r.result); },
+});
+await a.start();
+const { task_id } = await a.delegate('analyst', { type: 'research', title: 'Research ACME', prompt: 'Summarize tech stack' });
+const res = await a.request('analyst', { type: 'query', title: 'Q', prompt: 'HQ city?' }, { timeout: 30_000 });
+await a.stop();
+
+## Agent
+new Agent(options) — options (AgentOptions):
+  name (req), broker (req), credentials (req: MqttCredentials), persistence (req: Persistence),
+  namespace?, capabilities?, onTask?, onResult?, appVersion?, clientIdPrefix?, client?, logger?, debug?
+MqttCredentials: { orgId, tokenServiceUrl, secretKey?, userEmail?, externalToken? }   // orgId, NOT organizationId
+
+## Agent methods/props
+await start()                                  — connect + presence + subscribe inbox/results (idempotent)
+await stop()                                   — offline presence + disconnect
+await delegate(toAgent, opts) -> { task_id }   — fire-and-forget; opts { type, title, prompt, priority?, metadata?, parentTaskId?, requiresApproval? }
+await request(toAgent, opts) -> TaskResultNotification — sync; opts above + timeout? (ms, default 60000); throws on timeout
+await notifyInbox(targetAgent, taskId)         — re-publish inbox for an existing task (approval flow)
+await peer(name, timeoutMs?) -> AgentCard|null — exact-topic peer lookup (any broker)
+await peers(filter?) -> AgentCard[]            — wildcard enumerate; filter { capability? }; may be empty if broker blocks wildcards
+get isOnline -> boolean
+readonly name, namespace, capabilities, topics
+
+## Task (passed to onTask)
+props: task_id, from, to, type, title, priority, metadata, messages (MessageRecord[]), parentTaskId
+await complete(result: string, metadata?)      — mark completed + publish result
+await fail(reason: string)                     — mark failed + publish result
+await appendMessage({ content, role?, metadata? }) — append agent/system message
+Handler MUST call complete() or fail(); otherwise SDK auto-fails the task.
+
+## Persistence
+InMemoryPersistence — tests/samples only (state lost on restart).
+Persistence interface — implement: createTask, getTask, updateTask, appendMessage, getMessages.
+
+## Other exports
+buildTopics(namespace), normalizeNamespace(ns), type Topics
+Types: AgentCard, TaskRecord, NewTask, MessageRecord, NewMessage, TaskStatus, MessageRole, TaskNotification, TaskResultNotification, AgentOptions, DelegateOpts, RequestOpts, AgentLogger
+VERSION
+
+## MQTT topics (namespace {ns}, default a2a/v1)
+{ns}/agents/{name}/card    QoS1 retained — Agent Card (discovery)
+{ns}/agents/{name}/status  QoS1 retained — online/offline presence (LWT-aware)
+{ns}/tasks/{name}/inbox    QoS1          — inbound task notifications { task_id }
+{ns}/tasks/{name}/results  QoS1          — results for tasks this agent delegated
+{ns}/tasks/{task_id}/result QoS1         — per-task result (MQTT 5 request/response)
+
+## Hosts
+Native MQTT-over-TLS broker (server agents): mqtts://connect.cloudsignal.app:8883
+Browser/WebSocket broker: wss://connect.cloudsignal.app:18885/ (trailing slash required)
+Token service (all auth): https://auth.cloudsignal.app
+Management API: https://api.cloudsignal.app
+Org id: org_short_id = org_ + 12 chars, e.g. org_k7xm4pqr2n5t. All hosts use the cloudsignal.app domain — never a .com variant.
+
+## Rules
+- Ask auth mode first (mode 1 external IdP vs mode 2 secret key) — field shapes differ.
+- Never ship sk_ to the browser; server-side SDK only. Use placeholders (sk_your_..., <IdP JWT>).
+- Always install the @cloudsignal/mqtt-client peer dep (>=2.2.0).
+- Use the real Agent API; never mqtt.js, raw connect(), .on(), or .publish().
+- credentials uses orgId (not organizationId); tokenServiceUrl required; secret-key mode needs secretKey AND userEmail.
+- Use canonical hosts above; do not guess.
+- Provide a real Persistence in production (InMemoryPersistence loses state on restart).
